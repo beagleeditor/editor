@@ -122,6 +122,7 @@ pub fn run() {
             terminal::terminal_stop,
             read_dir,
             fs::list_extensions,
+            fs::resolve_extension_env,
             fs::extensions_directory,
             fs::install_extension,
             fs::install_extension_from_git,

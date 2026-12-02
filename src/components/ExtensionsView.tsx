@@ -3,7 +3,7 @@ import { UiIcon } from "./CustomIcon";
 import { useState } from "react";
 
 type Extension = {
-  manifest: { id: string; name: string; version: string; description?: string; type?: string; permissions?: string[] };
+  manifest: { id: string; name: string; version: string; description?: string; type?: string; permissions?: string[]; network?: unknown };
   path: string;
 };
 
@@ -64,6 +64,12 @@ export default function ExtensionsView({ extensions, status, directory, enabled,
                 <div className="extension-card-title">{manifest.name}<span>v{manifest.version}</span></div>
                 {manifest.type === "theme" && <span className="extension-type-label">Color theme</span>}
                 <p>{manifest.description || "No description provided."}</p>
+                <div className="extension-capabilities">
+                  {(manifest.permissions ?? []).includes("notifications") && <span className="extension-capability" title="Can show in-app notifications">Notifications</span>}
+                  {(manifest.permissions ?? []).includes("network") && <span className="extension-capability" title="Can reach networks declared in its manifest via a host proxy">Network</span>}
+                  {(manifest.permissions ?? []).includes("editor") && <span className="extension-capability" title="Can read the active document and edit the editor">Editor</span>}
+                  {(manifest.permissions ?? []).some((permission) => permission !== "notifications" && permission !== "network" && permission !== "editor") && <span className="extension-capability warning" title="Requests capabilities this version does not recognise">Unknown</span>}
+                </div>
                 <code title={manifest.id}>{manifest.id}</code>
               </div>
               <button className={`extension-toggle ${isEnabled ? "enabled" : ""}`} onClick={() => onToggle(manifest.id, !isEnabled)} aria-pressed={isEnabled} title={isEnabled ? "Disable extension" : "Enable extension"}>

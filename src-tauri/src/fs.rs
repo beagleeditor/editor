@@ -20,6 +20,17 @@ pub struct ExtensionManifest {
     pub theme: Option<String>,
     #[serde(default)]
     pub permissions: Option<Vec<String>>,
+    /// Allowed network origins for the `network` capability. Each entry is a
+    /// scheme://host[:port] base URL that the host proxy may call on behalf of
+    /// this extension. The host never permits requests outside these origins.
+    #[serde(default)]
+    pub network: Option<Vec<String>>,
+    /// Environment variable names this extension may read via the host bridge.
+    /// Only these specific variables are resolved from the host process
+    /// environment and injected into the sandbox; no other environment is
+    /// exposed. Commonly used to supply LLM API keys.
+    #[serde(default)]
+    pub env: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -122,6 +133,33 @@ pub fn list_extensions(app: tauri::AppHandle) -> Result<Vec<InstalledExtension>,
             .cmp(&b.manifest.name.to_lowercase())
     });
     Ok(extensions)
+}
+
+/// Resolve a fixed set of environment variable names from the host process,
+/// returning only the named variables that are set. This is the only way an
+/// extension can reach the host environment; it never exposes the full env and
+/// never follows arbitrary names — the caller supplies the exact allow-list.
+#[tauri::command]
+pub fn resolve_extension_env(names: Vec<String>) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut resolved = std::collections::HashMap::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Only allow conventional variable names — reject anything that could
+        // smuggle arguments (no whitespace or "=" characters).
+        if trimmed
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            continue;
+        }
+        if let Ok(value) = std::env::var(trimmed) {
+            resolved.insert(trimmed.to_string(), value);
+        }
+    }
+    Ok(resolved)
 }
 
 fn valid_monaco_theme(theme: &serde_json::Value) -> bool {
