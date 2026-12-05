@@ -1,0 +1,8 @@
+{
+  "id": "wrap-text",
+  "name": "Wrap Text",
+  "version": "1.0.0",
+  "description": "Hard-wrap text to a maximum line width, or rejoin wrapped paragraphs.",
+  "main": "main.js",
+  "permissions": ["editor"]
+}

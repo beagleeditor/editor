@@ -1,0 +1,8 @@
+{
+  "id": "text-transform",
+  "name": "Text Transform",
+  "version": "1.0.0",
+  "description": "Uppercase, lowercase, titlecase, and toggle-case the current selection.",
+  "main": "main.js",
+  "permissions": ["editor"]
+}

@@ -29,10 +29,14 @@ type Props = {
   allowExtensions: boolean;
 };
 
-export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRef, tabsRef, setTabs, editorRef, setExtensionCommands, setExtensionStatusItems, setExtensionStatus, onNotification, permissionRevision, allowExtensions }: Props) {
+export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRef, tabsRef, workspaceDirRef, activeDocumentListeners, setTabs, editorRef, setExtensionCommands, setExtensionStatusItems, setExtensionStatus, onNotification, permissionRevision, allowExtensions }: Props) {
   useEffect(() => {
     let cancelled = false;
-    const sandboxes = new Map<string, () => void>();
+    const sandboxes = new Map<string, { dispose: () => void; broadcastEditorEvent: (event: string, payload: unknown) => void }>();
+    // Track editor-event subscriptions so broadcasts can be scoped to listeners.
+    const activeEventSubs = new Set<{ event: string; subscriptionId: number; extensionId: string }>();
+    // Current Monaco decoration ids owned per-extension (replaced on each call).
+    const extensionDecos = new Map<string, string[]>();
     const commands: Command[] = [];
     const statusItems: ExtensionStatusItem[] = [];
     const publish = () => {
@@ -53,7 +57,7 @@ export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRe
         if (cancelled) break;
         if (enabledExtensions[manifest.id] === false || manifest.type === "theme") continue;
         const requestedPermissions = [...new Set((manifest.permissions ?? []).filter((permission) => permission === "notifications" || permission === "network" || permission === "editor"))] as Array<"notifications" | "network" | "editor">;
-        const dispose = startExtensionSandbox({ ...extension, permissions: requestedPermissions }, {
+        const extensionRuntime = startExtensionSandbox({ ...extension, permissions: requestedPermissions }, {
           onCommand: ({ id, title }, invoke) => {
             const fullId = `${manifest.id}.${id}`;
             const command: Command = { id: fullId, label: title, category: manifest.name, extensionId: manifest.id, run: async () => {
@@ -94,6 +98,102 @@ export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRe
             if (!tab) return null;
             return { id: tab.id, name: tab.name, path: tab.path ?? null, language: tab.language, content: tab.content, dirty: tab.dirty };
           },
+          // Editor capability: read all open document snapshots.
+          onGetOpenDocuments: () => (tabsRef.current ?? []).map((tab) => ({ id: tab.id, name: tab.name, path: tab.path ?? null, language: tab.language, content: tab.content, dirty: tab.dirty })),
+          onGetWorkspaceDirectory: () => workspaceDirRef.current,
+          onSearchWorkspace: async (query) => {
+            // Search only the open documents and report matches. Full on-disk
+            // workspace search is not exposed to sandboxes; keep scope local.
+            const results = (tabsRef.current ?? [])
+              .filter((tab) => tab.path && tab.content.includes(query))
+              .map((tab) => ({ path: tab.path, matches: countOccurrences(tab.content, query), snippet: extractSnippet(tab.content, query) }));
+            return results;
+          },
+          // Editor capability: selection / position / editing helpers (Monaco).
+          onGetEditorSelection: () => {
+            const editor = editorRef.current;
+            const model = editor?.getModel?.();
+            if (!editor || !model) return null;
+            const selection = editor.getSelection();
+            if (!selection) return null;
+            return { startRow: selection.startLineNumber, startColumn: selection.startColumn, endRow: selection.endLineNumber, endColumn: selection.endColumn, text: model.getValueInRange(selection) };
+          },
+          onGetEditorPosition: () => {
+            const editor = editorRef.current;
+            const position = editor?.getPosition?.();
+            if (!position) return null;
+            return { lineNumber: position.lineNumber, column: position.column };
+          },
+          onReplaceEditorSelection: (text) => {
+            const editor = editorRef.current;
+            if (!editor) return false;
+            const selection = editor.getSelection();
+            if (!selection) return false;
+            editor.executeEdits("extension", [{ range: selection, text, forceMoveMarkers: true }]);
+            return true;
+          },
+          onInsertTextAtCursor: (text) => {
+            const editor = editorRef.current;
+            if (!editor) return false;
+            const position = editor.getPosition();
+            if (!position) return false;
+            editor.executeEdits("extension", [{ range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column), text, forceMoveMarkers: true }]);
+            return true;
+          },
+          onSetEditorPosition: (lineNumber, column) => {
+            const editor = editorRef.current;
+            if (!editor) return false;
+            const model = editor.getModel();
+            if (!model) return false;
+            const safeLine = Math.max(1, Math.min(lineNumber, model.getLineCount()));
+            const lineContent = model.getLineContent(safeLine);
+            const safeColumn = Math.max(1, Math.min(column, lineContent.length + 1));
+            editor.setPosition({ lineNumber: safeLine, column: safeColumn });
+            editor.revealLine(safeLine);
+            return true;
+          },
+          onGetEditorLanguage: () => editorRef.current?.getModel?.()?.getLanguageId?.() ?? activeTabRef.current?.language ?? null,
+          onSetEditorLanguage: (language) => {
+            const model = editorRef.current?.getModel?.();
+            if (!model) return false;
+            const supported = monaco.languages.getLanguages().some((l) => l.id === language) ? language : "plaintext";
+            monaco.editor.setModelLanguage(model, supported);
+            return true;
+          },
+          onGetEditorLineCount: () => editorRef.current?.getModel?.()?.getLineCount?.() ?? 0,
+          onGetEditorLineContent: (lineNumber) => {
+            const model = editorRef.current?.getModel?.();
+            if (!model) return null;
+            if (lineNumber < 1 || lineNumber > model.getLineCount()) return null;
+            return model.getLineContent(lineNumber);
+          },
+          onSetEditorDecorations: (decorations) => {
+            const model = editorRef.current?.getModel?.();
+            if (!model) return;
+            // Decorations are authored with documented `lineNumber` fields.
+            const converted = (Array.isArray(decorations) ? decorations : []).map((decor: any) => ({
+              range: decor.range
+                ? new monaco.Range(decor.range.startLineNumber ?? 1, decor.range.startColumn ?? 1, decor.range.endLineNumber ?? 1, decor.range.endColumn ?? 1)
+                : new monaco.Range((decor.lineNumber ?? 1), 1, (decor.lineNumber ?? 1), 1),
+              options: {
+                className: decor.className ?? "extension-decoration",
+                glyphMarginClassName: decor.glyphMarginClassName,
+                hoverMessage: typeof decor.hoverMessage === "string" ? { value: decor.hoverMessage } : decor.hoverMessage,
+                isWholeLine: decor.isWholeLine ?? true,
+              },
+            }));
+            // Replace this extension's own previous decorations in one call.
+            const previous = extensionDecos.get(manifest.id) ?? [];
+            extensionDecos.set(manifest.id, model.deltaDecorations(previous, converted));
+          },
+          onClearEditorDecorations: () => {
+            const model = editorRef.current?.getModel?.();
+            if (!model) return;
+            const ids = extensionDecos.get(manifest.id) ?? [];
+            if (ids.length === 0) return;
+            model.deltaDecorations(ids, []);
+            extensionDecos.set(manifest.id, []);
+          },
           // Editor capability: apply range-based edits through the Monaco model.
           onEditDocument: (edits) => {
             const model = editorRef.current?.getModel?.();
@@ -122,6 +222,8 @@ export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRe
             }
             return true;
           },
+          onSubscribeEditorEvent: (event, subscriptionId) => { activeEventSubs.add({ event, subscriptionId, extensionId: manifest.id }); },
+          onUnsubscribeEditorEvent: (subscriptionId) => { for (const sub of activeEventSubs) if (sub.subscriptionId === subscriptionId) activeEventSubs.delete(sub); },
           onNotification: (title, body) => {
             let stored: Record<string, string[]> = {};
             try { stored = JSON.parse(localStorage.getItem("beagle-extension-permissions") ?? "{}"); } catch { /* memory-only decision */ }
@@ -136,17 +238,68 @@ export function useExtensionRuntime({ extensions, enabledExtensions, activeTabRe
           },
           onError: (error) => setExtensionStatus(`${manifest.name} sandbox: ${error.slice(0, 240)}`),
         });
-        sandboxes.set(manifest.id, dispose);
+        sandboxes.set(manifest.id, extensionRuntime);
       }
       setExtensionStatus(extensions.some((extension) => extension.manifest.type !== "theme")
         ? "JavaScript extensions running in isolated sandboxes; system and workspace APIs are not exposed."
         : "No JavaScript extensions installed.");
     };
     activate();
+
+    const broadcast = (event: string, payload: unknown) => {
+      for (const runtime of sandboxes.values()) {
+        try { runtime.broadcastEditorEvent(event, payload); }
+        catch (error) { console.error(error); }
+      }
+    };
+
+    // Editor events: active-document, selection, and text-changes are pushed to
+    // any extension that subscribed via the onDidChange* APIs.
+    const activeDocListener = (document: Snapshot) => broadcast("active-document", document);
+    activeDocumentListeners.current.add(activeDocListener);
+
+    const editor = editorRef.current;
+    let selectionDisposable: monaco.IDisposable | null = null;
+    let textDisposable: monaco.IDisposable | null = null;
+    if (editor) {
+      selectionDisposable = editor.onDidChangeCursorSelection((event) => broadcast("editor-selection", {
+        startRow: event.selection.startLineNumber, startColumn: event.selection.startColumn,
+        endRow: event.selection.endLineNumber, endColumn: event.selection.endColumn,
+      }));
+      textDisposable = editor.onDidChangeModelContent(() => {
+        const tab = activeTabRef.current;
+        if (!tab) return;
+        broadcast("text-document", { document: { id: tab.id, name: tab.name, path: tab.path ?? null, language: tab.language, content: tab.content, dirty: tab.dirty } });
+      });
+    }
+
     return () => {
       cancelled = true;
-      for (const dispose of sandboxes.values()) dispose();
+      activeDocumentListeners.current.delete(activeDocListener);
+      selectionDisposable?.dispose();
+      textDisposable?.dispose();
+      for (const runtime of sandboxes.values()) runtime.dispose();
       sandboxes.clear();
     };
-  }, [extensions, enabledExtensions, allowExtensions, permissionRevision, activeTabRef, tabsRef, setTabs, editorRef, setExtensionCommands, setExtensionStatusItems, setExtensionStatus, onNotification]);
+  }, [extensions, enabledExtensions, allowExtensions, permissionRevision, activeTabRef, tabsRef, workspaceDirRef, activeDocumentListeners, setTabs, editorRef, setExtensionCommands, setExtensionStatusItems, setExtensionStatus, onNotification]);
+}
+
+// Count non-overlapping occurrences of `query` in `text` (case-sensitive).
+function countOccurrences(text: string, query: string): number {
+  let count = 0;
+  let index = 0;
+  while ((index = text.indexOf(query, index)) !== -1) {
+    count++;
+    index += query.length;
+  }
+  return count;
+}
+
+// Extract a short snippet of text surrounding the first match of `query`.
+function extractSnippet(text: string, query: string): string {
+  const index = text.indexOf(query);
+  if (index === -1) return "";
+  const start = Math.max(0, index - 60);
+  const end = Math.min(text.length, index + query.length + 60);
+  return (start > 0 ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
 }

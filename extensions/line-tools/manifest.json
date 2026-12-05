@@ -1,0 +1,8 @@
+{
+  "id": "line-tools",
+  "name": "Line Tools",
+  "version": "1.0.0",
+  "description": "Duplicate, sort, dedupe, and clean up lines.",
+  "main": "main.js",
+  "permissions": ["editor"]
+}

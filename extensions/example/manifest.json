@@ -3,5 +3,6 @@
   "name": "Word Counter",
   "version": "1.0.0",
   "description": "Counts words in the active document.",
-  "main": "main.js"
+  "main": "main.js",
+  "permissions": ["editor"]
 }

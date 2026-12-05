@@ -28,10 +28,29 @@ type SandboxCallbacks = {
   // Network capability (host-side proxy). The host performs the HTTP request;
   // the sandbox never has network access.
   onRequest(request: { method: string; url: string; headers: Record<string, string>; body?: string }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
-  // Editor capability. The host reads the active document and applies edits.
+  // Editor capability. The host reads documents, edits the editor, and scopes
+  // subscriptions / event fan-out.
   onGetActiveDocument(): DocumentSnapshot | null;
+  onGetOpenDocuments(): DocumentSnapshot[];
+  onGetWorkspaceDirectory(): string | null;
+  onSearchWorkspace(query: string): Promise<unknown>;
+  onGetEditorSelection(): unknown;
+  onGetEditorPosition(): unknown;
+  onReplaceEditorSelection(text: string): boolean;
+  onInsertTextAtCursor(text: string): boolean;
+  onSetEditorPosition(lineNumber: number, column: number): boolean;
+  onGetEditorLanguage(): string | null;
+  onSetEditorLanguage(language: string): boolean;
+  onGetEditorLineCount(): number;
+  onGetEditorLineContent(lineNumber: number): string | null;
+  onSetEditorDecorations(decorations: unknown[]): void;
+  onClearEditorDecorations(): void;
   onEditDocument(edits: EditorEdit[]): boolean;
   onUpdateDocument(content: string): boolean;
+  // Event subscriptions: the host informs the sandbox to register/unregister,
+  // and broadcasts editor events to all animated sandboxes.
+  onSubscribeEditorEvent(event: string, subscriptionId: number): void;
+  onUnsubscribeEditorEvent(subscriptionId: number): void;
 };
 
 // Normalize the manifest's `network` field into a list of origin strings.
@@ -62,7 +81,7 @@ export function startExtensionSandbox(
   extension: { manifest: { id: string; name: string; version: string; network?: unknown; env?: string[] }; entry: string; permissions?: ExtensionPermission[] },
   callbacks: SandboxCallbacks,
   env: Record<string, string> = {},
-): () => void {
+): { dispose: () => void; broadcastEditorEvent: (event: string, payload: unknown) => void } {
   const granted = new Set(extension.permissions ?? []);
   const allowedOrigins = parseOrigins(extension.manifest.network);
   const frame = document.createElement("iframe");
@@ -99,6 +118,15 @@ export function startExtensionSandbox(
         replyHandlers.delete(message.replyId);
         if (message.ok) handler.resolve(message.value);
         else handler.reject(new Error(String(message.error || 'Request failed')));
+      } else if (message.type === 'editor-event') {
+        // Dispatch only to this sandbox's subscribers for the given event.
+        const event = typeof message.event === 'string' ? message.event : null;
+        if (!event) return;
+        for (const entry of eventSubscriptions.values()) {
+          if (entry.event !== event) continue;
+          try { entry.listener(message.payload); }
+          catch (error) { send('error', { message: 'editor event listener: ' + String(error) }); }
+        }
       }
     });
 
@@ -114,6 +142,13 @@ export function startExtensionSandbox(
         }
       }, timeoutMs);
     });
+
+    // Event subscriptions for the onDidChange* APIs. Keyed by generated id so
+    // the host can target specific subscribers, and each can be disposed.
+    const eventSubscriptions = new Map();
+    const editorRequiresEditorPermission = () => {
+      if (!grantedPermissions.has('editor')) throw new Error('Permission denied: editor. Enable the editor capability in Extensions settings.');
+    };
 
     const api = Object.freeze({
       extension,
@@ -160,25 +195,103 @@ export function startExtensionSandbox(
         return callHost('http-request', { method, url: req.url, headers, body }, 90000);
       },
       //
-      // Editor capability (new): read the active document and apply edits.
+      // Editor capability (new, documented names): read the active document,
+      // open documents, workspace, and edit the editor through the host.
       //
-      activeDocument() {
-        if (!grantedPermissions.has('editor')) throw new Error('Permission denied: editor. Enable the editor capability in Extensions settings.');
+      getActiveDocument() {
+        editorRequiresEditorPermission();
         return callHost('get-active-document', {}, 10000);
       },
+      getOpenDocuments() {
+        editorRequiresEditorPermission();
+        return callHost('get-open-documents', {}, 10000);
+      },
+      getWorkspaceDirectory() {
+        editorRequiresEditorPermission();
+        return callHost('get-workspace-directory', {}, 10000);
+      },
+      searchWorkspace(query) {
+        editorRequiresEditorPermission();
+        if (typeof query !== 'string' || !query.trim()) throw new TypeError('searchWorkspace: a query string is required.');
+        return callHost('search-workspace', { query }, 30000);
+      },
+      getEditorSelection() {
+        editorRequiresEditorPermission();
+        return callHost('get-editor-selection', {}, 10000);
+      },
+      getEditorPosition() {
+        editorRequiresEditorPermission();
+        return callHost('get-editor-position', {}, 10000);
+      },
+      replaceEditorSelection(text) {
+        editorRequiresEditorPermission();
+        if (typeof text !== 'string') throw new TypeError('replaceEditorSelection: expected a string.');
+        return callHost('replace-editor-selection', { text }, 10000);
+      },
+      insertTextAtCursor(text) {
+        editorRequiresEditorPermission();
+        if (typeof text !== 'string') throw new TypeError('insertTextAtCursor: expected a string.');
+        return callHost('insert-text-at-cursor', { text }, 10000);
+      },
+      setEditorPosition(lineNumber, column) {
+        editorRequiresEditorPermission();
+        if (!Number.isInteger(lineNumber) || lineNumber < 1 || !Number.isInteger(column) || column < 1) throw new TypeError('setEditorPosition: lineNumber and column must be positive integers.');
+        return callHost('set-editor-position', { lineNumber, column }, 10000);
+      },
+      getEditorLanguage() {
+        editorRequiresEditorPermission();
+        return callHost('get-editor-language', {}, 10000);
+      },
+      setEditorLanguage(language) {
+        editorRequiresEditorPermission();
+        if (typeof language !== 'string' || !language.trim()) throw new TypeError('setEditorLanguage: expected a language string.');
+        return callHost('set-editor-language', { language }, 10000);
+      },
+      getEditorLineCount() {
+        editorRequiresEditorPermission();
+        return callHost('get-editor-line-count', {}, 10000);
+      },
+      getEditorLineContent(lineNumber) {
+        editorRequiresEditorPermission();
+        if (!Number.isInteger(lineNumber) || lineNumber < 1) throw new TypeError('getEditorLineContent: lineNumber must be a positive integer.');
+        return callHost('get-editor-line-content', { lineNumber }, 10000);
+      },
+      setEditorDecorations(decorations) {
+        editorRequiresEditorPermission();
+        if (!Array.isArray(decorations)) throw new TypeError('setEditorDecorations: expected an array.');
+        // Fire the decoration application; return a synchronous cleanup that the
+        // host resolves by clearing those decorations on the model.
+        const id = nextId++;
+        send('set-editor-decorations', { decorations, replyId: id });
+        let disposed = false;
+        return () => {
+          if (disposed) return;
+          disposed = true;
+          send('clear-editor-decorations', { replyId: id });
+        };
+      },
+      updateActiveDocument(content) {
+        editorRequiresEditorPermission();
+        if (typeof content !== 'string') throw new TypeError('updateActiveDocument: expected a string.');
+        return callHost('update-active-document', { content }, 10000);
+      },
       editDocument(edits) {
-        if (!grantedPermissions.has('editor')) throw new Error('Permission denied: editor. Enable the editor capability in Extensions settings.');
+        editorRequiresEditorPermission();
         if (!Array.isArray(edits)) throw new TypeError('editDocument: expected an array of edits.');
         return callHost('edit-document', { edits }, 10000);
       },
-      updateDocument(content) {
-        if (!grantedPermissions.has('editor')) throw new Error('Permission denied: editor. Enable the editor capability in Extensions settings.');
-        if (typeof content !== 'string') throw new TypeError('updateDocument: expected a string.');
-        return callHost('update-document', { content }, 10000);
-      },
+      // Event subscriptions: host pushes editor events to the sandbox.
+      onDidChangeActiveDocument(listener) { return subscribeEvent('active-document', listener); },
+      onDidChangeEditorSelection(listener) { return subscribeEvent('editor-selection', listener); },
+      onDidChangeTextDocument(listener) { return subscribeEvent('text-document', listener); },
+      //
+      // Backward-compatible aliases for the previously-shipped editor API.
+      //
+      activeDocument() { return api.getActiveDocument(); },
+      updateDocument(content) { return api.updateActiveDocument(content); },
       //
       // Host environment bridge (new): read a variable declared in the manifest
-      // `env` allow-list. No other environment data is exposed to the sandbox.
+      // env allow-list. No other environment data is exposed to the sandbox.
       //
       env(name) {
         if (typeof name !== 'string' || !name.trim()) throw new TypeError('env: a variable name is required.');
@@ -187,6 +300,21 @@ export function startExtensionSandbox(
         return Object.prototype.hasOwnProperty.call(env, name) ? env[name] : undefined;
       },
     });
+
+    function subscribeEvent(event, listener) {
+      editorRequiresEditorPermission();
+      if (typeof listener !== 'function') throw new TypeError('listener must be a function.');
+      const subscriptionId = nextId++;
+      eventSubscriptions.set(subscriptionId, { event, listener });
+      send('subscribe-editor-event', { event, subscriptionId });
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        eventSubscriptions.delete(subscriptionId);
+        send('unsubscribe-editor-event', { event, subscriptionId });
+      };
+    }
     try {
       const module = await import('data:text/javascript;charset=utf-8,' + encodeURIComponent(${JSON.stringify(extension.entry)}));
       const result = await module.activate?.(api);
@@ -200,8 +328,14 @@ export function startExtensionSandbox(
   const readReplyId = (data: any): number | null =>
     Number.isFinite(data.replyId) && typeof data.replyId === "number" ? data.replyId : null;
 
+  const readEventId = (data: any): number | null =>
+    Number.isFinite(data.subscriptionId) && typeof data.subscriptionId === "number" ? data.subscriptionId : null;
+
   const registeredCommands = new Map<string, () => void>();
   const registeredStatuses = new Map<string, () => void>();
+  // Count of active subscriptions per event type; used to skip broadcasting
+  // editor events nobody in this sandbox is listening to.
+  const subscribedEvents = new Map<string, number>();
   let disposed = false;
   const onMessage = (event: MessageEvent) => {
     if (disposed || event.source !== frame.contentWindow) return;
@@ -246,16 +380,97 @@ export function startExtensionSandbox(
       const replyId = readReplyId(data);
       if (replyId === null) return;
       void handlerWithReply(replyId, Promise.resolve(callbacks.onGetActiveDocument()));
+    } else if (data.type === "get-open-documents") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetOpenDocuments()));
+    } else if (data.type === "get-workspace-directory") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetWorkspaceDirectory()));
+    } else if (data.type === "search-workspace") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onSearchWorkspace(String(data.query ?? ""))));
+    } else if (data.type === "get-editor-selection") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetEditorSelection()));
+    } else if (data.type === "get-editor-position") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetEditorPosition()));
+    } else if (data.type === "replace-editor-selection") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onReplaceEditorSelection(typeof data.text === "string" ? data.text : "")));
+    } else if (data.type === "insert-text-at-cursor") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onInsertTextAtCursor(typeof data.text === "string" ? data.text : "")));
+    } else if (data.type === "set-editor-position") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onSetEditorPosition(Number(data.lineNumber), Number(data.column))));
+    } else if (data.type === "get-editor-language") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetEditorLanguage()));
+    } else if (data.type === "set-editor-language") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onSetEditorLanguage(typeof data.language === "string" ? data.language : "")));
+    } else if (data.type === "get-editor-line-count") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetEditorLineCount()));
+    } else if (data.type === "get-editor-line-content") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const replyId = readReplyId(data);
+      if (replyId === null) return;
+      void handlerWithReply(replyId, Promise.resolve(callbacks.onGetEditorLineContent(Number(data.lineNumber))));
+    } else if (data.type === "set-editor-decorations") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      callbacks.onSetEditorDecorations(Array.isArray(data.decorations) ? data.decorations : []);
+    } else if (data.type === "clear-editor-decorations") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      callbacks.onClearEditorDecorations();
     } else if (data.type === "edit-document") {
       if (!(extension.permissions ?? []).includes("editor")) return;
       const replyId = readReplyId(data);
       if (replyId === null) return;
       void handlerWithReply(replyId, Promise.resolve(callbacks.onEditDocument(Array.isArray(data.edits) ? data.edits : [])));
-    } else if (data.type === "update-document") {
+    } else if (data.type === "update-active-document") {
       if (!(extension.permissions ?? []).includes("editor")) return;
       const replyId = readReplyId(data);
       if (replyId === null) return;
       void handlerWithReply(replyId, Promise.resolve(callbacks.onUpdateDocument(typeof data.content === "string" ? data.content : "")));
+    } else if (data.type === "subscribe-editor-event") {
+      if (!(extension.permissions ?? []).includes("editor")) return;
+      const subscriptionId = readEventId(data);
+      if (subscriptionId === null) return;
+      const event = typeof data.event === "string" ? data.event : "";
+      subscribedEvents.set(event, (subscribedEvents.get(event) ?? 0) + 1);
+      callbacks.onSubscribeEditorEvent(event, subscriptionId);
+    } else if (data.type === "unsubscribe-editor-event") {
+      const subscriptionId = readEventId(data);
+      if (subscriptionId === null) return;
+      const event = typeof data.event === "string" ? data.event : "";
+      const count = subscribedEvents.get(event) ?? 0;
+      if (count <= 1) subscribedEvents.delete(event);
+      else subscribedEvents.set(event, count - 1);
+      callbacks.onUnsubscribeEditorEvent(subscriptionId);
     } else if (data.type === "error") {
       callbacks.onError(String(data.message ?? "Extension sandbox error"));
     }
@@ -278,7 +493,7 @@ export function startExtensionSandbox(
   window.addEventListener("message", onMessage);
   document.body.appendChild(frame);
 
-  return () => {
+  const dispose = () => {
     disposed = true;
     window.removeEventListener("message", onMessage);
     for (const dispose of registeredCommands.values()) dispose();
@@ -286,4 +501,12 @@ export function startExtensionSandbox(
     registeredCommands.clear(); registeredStatuses.clear();
     frame.remove();
   };
+
+  const broadcastEditorEvent = (event: string, payload: unknown) => {
+    if (disposed || !frame.contentWindow) return;
+    if (!subscribedEvents.has(event)) return;
+    frame.contentWindow.postMessage({ __beagleExtensionHost: true, type: "editor-event", extensionId: extension.manifest.id, event, payload }, "*");
+  };
+
+  return { dispose, broadcastEditorEvent };
 }
